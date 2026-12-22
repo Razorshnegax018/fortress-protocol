@@ -3,6 +3,7 @@
 // Run: cargo run --bin mock_client
 // (make sure a peer node is already listening on PEER_ADDRESS below)
 
+use std::time::Duration;
 use bytes::{BufMut, BytesMut};
 use ed25519_dalek::{Signer, SigningKey};
 use rand::rngs::OsRng;
@@ -28,7 +29,7 @@ pub struct ConnectionPacket<'a> {
 /** Data that the client sends to a peer when requesting a mutation (copy of struct from crate) */
 #[derive(Serialize, Deserialize)]
 pub struct ClientTransaction<'a> {
-    #[serde(borrow)] pub key: &'a [u8], #[serde(borrow)] pub value: &'a [u8], 
+    #[serde(borrow)] pub key: &'a [u8], #[serde(borrow)] pub value: &'a [u8],
     #[serde(borrow)] pub pubkey: &'a [u8], #[serde(borrow)] pub unsigned_tx: &'a [u8],
     #[serde(borrow)] pub signed_tx: &'a [u8]
 }
@@ -71,15 +72,17 @@ async fn main() -> std::io::Result<()> {
 
     let payload = serialize_into(&mut pool, &packet).freeze();
 
-    // connect to peer
-    let stream = TcpStream::connect(PEER_ADDRESS).await?;
+    for _ in 0..96 {
+        // connect to peer
+        let stream = TcpStream::connect(PEER_ADDRESS).await?;
 
-    // make the framed
-    let codec = LengthDelimitedCodec::builder()
-        .length_field_length(2).little_endian().new_codec();
-    let mut framed = Framed::new(stream, codec);
+        // make the framed
+        let codec = LengthDelimitedCodec::builder()
+            .length_field_length(2).little_endian().new_codec();
+        let mut framed = Framed::new(stream, codec);
 
-    framed.send(payload).await?;
+        framed.send(payload.clone()).await?;
+    }
 
     // wait few seconds for peer, then drop
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;

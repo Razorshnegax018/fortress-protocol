@@ -53,7 +53,7 @@ pub async fn start_bootnode() {
 		let Ok(mut leader_socket) = leader_rx.await
 			else { eprintln!("Leader failed to connect to bootnode"); return; };
 
-		println!("Bootnode waiting for updates from the leader node...");
+		// println!("Bootnode waiting for updates from the leader node...");
 		while let Some(Ok(addr_list)) = leader_socket.next().await {
 			let mut write_lock = update_task_list.lock().await;
 
@@ -98,7 +98,7 @@ pub async fn start_bootnode() {
 		// create a buffer to store the result from the select
     	let mut network_buffer: Option<Result<BytesMut, std::io::Error>>;
 
-		println!("Bootnode waiting for new nodes to join...");
+		// println!("Bootnode waiting for new nodes to join...");
 
 		// create a reusable timeout timer
 		let sleep = tokio::time::sleep(Duration::from_millis(1700));
@@ -108,7 +108,7 @@ pub async fn start_bootnode() {
 		// create the option wrapper for the leader sender
 		let mut leader_tx = Some(_leader_tx);
 		while let Ok((socket, addr)) = listener.accept().await {
-			println!("FROM BOOTNODE - New node joined");
+			// println!("FROM BOOTNODE - New node joined");
 
 			// create a framed for the connected machine - leader or peer
 			// TODO - dynamically split and rebuild to change size depending of if it's leader or peer
@@ -177,13 +177,12 @@ pub async fn start_bootnode() {
 							bincode::serialize_into((&mut payload).writer(), &RefuseConnection { msg: b"Validators Full" }).unwrap();
 							
 							// send it to connected peer and continue on with loop
-							socket_framed.send(payload.split_off(payload.len()).freeze()).await?;
+							socket_framed.send(payload.split_off(payload.len()).freeze()).await?; continue;
 						}
 
 						// For now, just send the ID as an u8 first without standardizing it.
 						let mut given_peer_id: Vec<u8> = Vec::new(); given_peer_id.push(NODE_ID_COUNTER.get());
 						socket_framed.send(Bytes::from(given_peer_id)).await?;
-
 
 						/* if let Err(_) = send_connection_packet("bootnode", BOOTNODE_ADDRESS, None,
 							NODE_ID_COUNTER.get(), &mut socket_framed, &mut send_pool).await {

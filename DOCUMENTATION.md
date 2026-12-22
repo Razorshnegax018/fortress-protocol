@@ -1,5 +1,32 @@
 ### Journey documentation
 
+- Dec 22nd
+  - There were actually 2 bugs afoot - 1st was that I was reading a dry vote count (since I extracted the vote count variable so that I wouldn't need a reference, it was reading the pre-increment vote count) and 2nd was the aformentoned 'stale sequence number' count (transactions coming in during consensus get incorrect sequence numbers)
+  - What to do next: implement a proper watermarking and checkpoint system. establish checkpoint size L = whatever, and window size K = 2L. Start low watermark h at 0 and high watermark H at K. Don't check for strict equality on sequence counters, check for between watermarks h <= seq_counter <= H. Upon each checkpoint reached, send a CHECKPOINT message with signed consensus state to update watermarks (h += L, H += L)  
+
+- Dec 17th
+  - Even if I'm not supposed to let peers have their own sequence numbers, what is happening on rapid-fire/instant transactions is that peers are assigning stale sequence numbers to new transactions
+  - A transaction will come, and then peers will be running consensus on the first tx properly assigned sequence number x, and then another tx will come during consensus on the first tx to be incorrectly assigned sequence number x instead of x + 1, because consensus is yet to be finished and tx + 1 is stamped with tools.sequence number
+  - Thinking of simply incrementing sequence counter upon tx arrival instead of finality? 
+
+- Nov 21st
+  - Consensus rewrite is done. (Seems like I was gonna put something else here but didn't)
+
+- Nov 10th
+  - Consensus rewrite. Looks like when requests are sent instantly, leader is too fast. Which means broken design for consensus.
+  - Rewrite goes like this - two stack-based (FnvIndexMap) HashMaps, each 16 peers * 128 rounds in size, for storing votes. On each vote store, peer checks that specific round for a quorum
+    - If quorum on prepare, then move to commit. If quorum on commit, then save key/value pair to memory
+    - This permanent loop architecture will require significant re-routing of how transactions move through the engine. 
+    - TODO - I'm thinking of a loop { select! } scenario in the consensus engine, where I select between the peer/engine_rx (receiving new transactions) and vote_rx (receiving new votes) and wrap that all in an infinite loop 
+
+- Nov 7th
+  - So I spent a long time doing very basic, time delta profiling trying to verify some of my performance claims, and yeah I think I'm just gonna change my tune
+  - One big thing I was talking about earlier was how I gave the consensus thread a high QoS class for maximum performance. Yeah I *gave* it the class, like taskinfo says I requested it, the class was never effective. 
+  - Because of this, the kernel was aggressively scheduling threads onto E-Cores, especially during consensus. I think this is because Consensus is I/O bound and not CPU bound, and so waiting on all those sockets over and over again just had xnu throw it onto E cores
+  - I tried a lot to invert this behavior. I tried using libc calls to set the QoS class instead of gdt_cpus, and then I tried using the mach realtime band thing (I don't think it worked because it's not supposed to be used for I/O bound work), and I even tried warming up the application by having it do a busy loop spin (which worked! - but then immediately started switching to E-cores the moment consensus started)
+    - I even tried making the loop checking for votes in wait for quorum spin (loop { .try_recv() })! That didn't work either
+  - I just am going to stop fighting the kernel's behavior. No QoS requests, no realtime anything, no spinning warmup or spinning wait for quorum gave the lowest consensus times of between 250-400 microseconds, where as everything else was 450-500 microseconds. The bootstrapped benchmark has spoken, and cache locality is cache locality, even if it's on E-Core clusters
+
 - Oct 30th
   - Yes, this entire time has been spent fixing a various bugs instead of working on view change
   - Summary of changes: 

@@ -3,6 +3,7 @@ use arrayvec::ArrayVec;
 use bytes::{BufMut, Bytes, BytesMut};
 use ed25519_dalek::{Signature, Signer, SigningKey, Verifier, VerifyingKey};
 use futures::SinkExt;
+use heapless::index_map::FnvIndexMap;
 use serde::{Deserialize, Serialize};
 use tokio::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpStream, tcp::OwnedWriteHalf}, sync::mpsc, time::{Instant, Sleep}};
 use tokio_util::{codec::{Framed, LengthDelimitedCodec}};
@@ -43,7 +44,7 @@ pub async fn verify_transaction(
 
 /// @util shorthand for returning `tokio::io::Err(...)`
 #[inline(always)]
-pub fn return_err<T>(msg: &'static str) -> Result<T, std::io::Error> 
+pub fn return_err<T>(msg: &str) -> Result<T, std::io::Error>
     { return Err(io::Error::new(ErrorKind::Other, msg)) }
 
 /// @util crafts and sends a ConnectionPacket through a given TCP connection
@@ -74,30 +75,43 @@ where Writer: AsyncWriteExt + Unpin {
     Ok(())
 }
 
-/// @util waits for signed prepare votes and commit certs from reader task until pBFT quorum of 2f + 1
-/// TODO: CHANGE RETURN SIGNATURE TO RESULT
+use tokio::sync::mpsc::error::TryRecvError;
+
+fn build_vote_key(vote_type: &[u8], pubkey: &[u8], counters: [u32; 2]) -> io::Result<[u8; 40]> {
+    let stage_code = if vote_type == b"PREPARE" { b"PREP" }
+    else if vote_type == b"COMMIT" { b"COMT" } else { return return_err("invalid vote type") };
+
+    // vote key size: 32 (pubkey) + 4 (stage code) + 4 (round)
+    let mut vote_key: [u8; 40] = [0u8; 40];
+
+    vote_key.copy_from_slice(pubkey.as_ref());
+    vote_key.copy_from_slice(stage_code.as_ref());
+    vote_key.copy_from_slice(counters[0].to_le_bytes().as_ref());
+    
+    Ok(vote_key)
+}
+
 pub async fn wait_for_quorum(
-    vote_receiver: &mut mpsc::Receiver<ActorRequest>, sequence_counters: (u32, u32),
-    quorum_counter: &mut u32, len: usize, faulty: u32, stage: &'static [u8]) {
-
-    // if F is 1, we most likely don't have enough nodes to do a real quorum calculation
-    // so default to a quorum of 1 + peer registry length:
-    // - one for the node calling the function + all other nodes in the registry
-    let quorum = if faulty == 1 { (len + 1) as u32 } else { 2 * faulty + 1 };
-
-    // create a (stack-based) hashset to guard against vote duplication
+    vote_receiver: &mut mpsc::Receiver<ActorRequest>,
+    sequence_counters: (u32, u32),
+    quorum_counter: &mut u32,
+    len: usize,
+    faulty: u32,
+    stage: &'static [u8],
+) {
+    let quorum = if len < 3 { (len + 1) as u32 } else { 2 * faulty + 1 };
     let mut dedup_guard: FnvIndexSet<[u8; 32], 16> = FnvIndexSet::new();
 
     while let Some(value) = vote_receiver.recv().await {
         match value {
-            ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, payload: _ } => {
+            ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters: _ } => {
 
                 // first check if the vote is for the right stage
                 if vote_type == Bytes::from_static(stage)  {
 
                     // next, check if the vote hash already been counted
                     if dedup_guard.contains(&pubkey) { eprintln!("Duplication attempt detected"); continue; }
-                    
+
                     // then, check if the sequence counters match
                     if sequence_counters.0 == sequence_counters.1 {
                         *quorum_counter += 1; dedup_guard.insert(pubkey).unwrap();
@@ -105,10 +119,10 @@ pub async fn wait_for_quorum(
 
                     // finally, if quorum has been reached, stop listening for votes
                     if *quorum_counter >= quorum { break; }
-                } 
+                }
             }, _ => { eprintln!("Wait for quorum got a bad ActorRequest enum type"); }
         }
-    }
+    } 
 }
 
 
@@ -136,7 +150,7 @@ pub async fn peer_wait_for_quorum(
         tokio::select! {
             Some(value) = vote_receiver.recv() => {
                 match value {
-                    ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, payload } => {
+                    ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters } => {
 
                         // first check if the vote is for the right stage, or if it's a view change
                         if Bytes::from_static(stage) == vote_type {
@@ -150,7 +164,7 @@ pub async fn peer_wait_for_quorum(
                             }
 
                             // check if the leader has responded
-                            if &payload[..] == b"LEADER" { LEADER_RESPONSE.set(true) }
+                            // if &payload[..] == b"LEADER" { LEADER_RESPONSE.set(true) }
 
                             // finally, if a quorum has been reached,
                             if *quorum_counter >= quorum { break; }
@@ -166,16 +180,17 @@ pub async fn peer_wait_for_quorum(
                 let sleep = tokio::time::sleep(Duration::from_millis(200)); tokio::pin!(sleep);
 
                 // create the vote payload and put the new view number and our seq counter in it
-                let mut payload = BytesMut::with_capacity(8); tools.view_number += 1;
+                let mut counters: [u32; 2] = [0u32; 2];
 
-                payload.put_u32_le(tools.view_number);
-                payload.put_u32_le(tools.sequence_counter);
+                tools.view_number += 1;
+
+                counters[0] = tools.view_number; counters[0] = tools.sequence_counter;
 
                 // craft and serialize the view change vote
                 let view_change_vote = ActorRequest::PeerVote {
                     vote_type: Bytes::from_static(b"VIEW-CHANGE"),
                     signed_msg: Bytes::copy_from_slice(&signing_key.sign(b"VIEW-CHANGE").to_bytes()),
-                    pubkey: signing_key.verifying_key().to_bytes(), payload: payload.freeze(),
+                    pubkey: signing_key.verifying_key().to_bytes(), counters
                 };
 
                 let vote_bytes = serialize_into(&mut serialization_pool, &view_change_vote).freeze();
@@ -202,7 +217,7 @@ pub async fn peer_wait_for_quorum(
 
                     while let Some(value) = vote_receiver.recv().await {
                         match value {
-                            ActorRequest::PeerVote { ref vote_type, signed_msg: _, pubkey, payload: _ } => {
+                            ActorRequest::PeerVote { ref vote_type, signed_msg: _, pubkey, counters: _ } => {
 
                                 // first check if the vote is for the right stage
                                 if *vote_type == Bytes::from_static(b"VIEW-CHANGE")  {
@@ -309,6 +324,33 @@ pub fn reset_timer(sleep: &mut Pin<&mut Sleep>, time: u64) {
     sleep.as_mut().reset((Instant::now() + Duration::from_millis(time)).into());
 }
 
+/// function to send votes to peers
+pub async fn send_vote(
+    counter_map: &mut FnvIndexMap<u32, (u8, bool), 128>,
+    counters: [u32; 2], stage: &'static str,
+    tools: &mut ConsensusTools,
+    signing_key: &mut SigningKey,
+    serialization_pool: &mut BytesMut,
+    sleep: &mut Pin<&mut Sleep>) {
+    // add self to counter
+    if let Some((vote_count, _)) = counter_map.get_mut(&counters[0]) {
+        *vote_count += 1
+    } else { let Ok(_) = counter_map.insert(counters[0], (1u8, false))
+    else { println!("Could not insert vote"); return }; }
+
+    // once the transaction has been verified craft the given stage vote
+    let vote_payload = create_vote(stage, &signing_key, serialization_pool, counters);
+
+    reset_timer(sleep, 1500);
+
+    // loop through registry (active-ids list) and send stage vote to all peer nodes
+    for index in &tools.active_indexes {
+        send_with_timeout(&mut tools.registry[*index].as_mut().unwrap(), vote_payload.clone(), sleep).await;
+
+        reset_timer(sleep, 1500);
+    }
+}
+
 // @util takes a reference to a framed socket and a pinned tokio timer to select between the two
 pub async fn send_with_timeout(
     socket: &mut Framed<OwnedWriteHalf, LengthDelimitedCodec>,
@@ -319,13 +361,13 @@ pub async fn send_with_timeout(
     }
 }
 
-pub fn create_vote(vote_type: &'static str, signing_key: &SigningKey, serialization_pool: &mut BytesMut) -> Bytes {
+pub fn create_vote(vote_type: &'static str, signing_key: &SigningKey, serialization_pool: &mut BytesMut, counters: [u32; 2]) -> Bytes {
     let signed_prepare_vote = signing_key.sign(vote_type.as_bytes()).to_bytes();
 
     let prepare_vote = ActorRequest::PeerVote { 
         vote_type: Bytes::from_static(vote_type.as_bytes()), 
         signed_msg: Bytes::copy_from_slice(&signed_prepare_vote),
-        pubkey: signing_key.verifying_key().to_bytes(), payload: Bytes::new()
+        pubkey: signing_key.verifying_key().to_bytes(), counters
     };
 
     return serialize_into(serialization_pool, &prepare_vote).freeze().clone();
