@@ -5,6 +5,7 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use arrayvec::ArrayVec;
 use bytes::{Buf, Bytes, BytesMut};
 use ed25519_dalek::{Signature, SigningKey, Verifier, VerifyingKey};
+use sha2::{Sha256, Digest};
 use rand::rngs::OsRng;
 
 use futures::{SinkExt, StreamExt};
@@ -33,6 +34,13 @@ static BOOTNODE_ADDRESS: &str = "127.0.0.1:1100";
 pub struct Transaction {
     pub seq_counter: u32, pub view_number: u32, pub client_key: Bytes,
     pub key: Bytes, pub value: Bytes, pub unsigned_msg: Bytes, pub signed_msg: Bytes
+}
+
+// Struct that combines voting stage, sequence and view numbers, and tx digest (key + value hashed) to be signed and verified during voting
+#[derive(Serialize, Deserialize)]
+pub struct Vote<'a> {
+    #[serde(borrow, with = "serde_bytes")] pub stage: &'a [u8],
+    pub digest: [u8; 32], pub sequence_counter: u32, pub view_number: u32
 }
 
 /** Struct that packages required tools for consensus
@@ -149,14 +157,15 @@ pub type ConsensusTools = ConsensusToolsStruct;
 /// ---
 /// * @branch PeerVote: a vote (cert) from a peer to be sent over the network to a reader task
 ///     * @field vote type: the stage the peer is voting for (prepare, commit cert)
-///     * @field signed_msg: the vote type name signed with the peer's private key
-///         * (since the vote type is signed no need for unsigned_msg)
-///     * @field payload: for sequence counter and view number
+///     * @field signed_msg: the vote struct signed with the peer's private key
+///     * @field unsigned_msg: the vote struct serialized into bytes
+///     * @field counters: for sequence counter and view number
 #[derive(Serialize, Deserialize, Debug)]
 pub enum ActorRequest {
     ConsensusRequest { transaction: Transaction },
     PeerConsensusRequest { transaction: Transaction },
-    PeerVote { vote_type: Bytes, signed_msg: Bytes, pubkey: [u8; 32], counters: [u32; 2] }
+    PeerVote { vote_type: Bytes, unsigned_msg: Bytes, signed_msg: Bytes,
+        pubkey: [u8; 32], counters: [u32; 2] }
 }
 
 pub struct RegistrationRequest { pub socket: OwnedWriteHalf, pub addr: SocketAddr, pub pubkey: [u8; 32], pub node_id: u8 }
@@ -381,10 +390,11 @@ pub async fn reader_task(mut read_framed: ReadFramed, engine_tx: mpsc::Sender<Ac
             // Step 2 - send either transaction payload or vote to the consensus actor
             // (all receivers expect payload type ActorRequest
             // so just pass along the deserialized request)
-            Ok(request) => { match request {
+            Ok(mut request) => { match &mut request {
 
                 // If it's a vote or cert from a peer, verify it before sending to quorum counter
-                ActorRequest::PeerVote { ref vote_type, ref signed_msg, pubkey: _, counters: _ } => {
+                ActorRequest::PeerVote { unsigned_msg, signed_msg,
+                    vote_type: _, pubkey: req_pubkey, counters: _,  } => {
                     // Step 1 - create the verifying key from the pubkey bytes
                     let key_bytes: [u8; 32] = io_err(pubkey[..].try_into())?;
                     let verifying_key = io_err(VerifyingKey::from_bytes(&key_bytes))?;
@@ -393,8 +403,11 @@ pub async fn reader_task(mut read_framed: ReadFramed, engine_tx: mpsc::Sender<Ac
                     let signed_bytes: [u8; 64] = io_err(signed_msg[..].try_into())?;
                     let signature = Signature::from_bytes(&signed_bytes);
 
+                    // Step 2.5 - make sure the pubkey in the vote matches the local connection one
+                    *req_pubkey = pubkey;
+
                     // Step 3 - Verify client message/vote and send to engine if valid
-                    match verifying_key.verify(&vote_type[..], &signature) {
+                    match verifying_key.verify(&unsigned_msg[..], &signature) {
                         Ok(_) => { io_err(vote_tx.send(request).await)?; },
                         Err(_) => { eprintln!("failed cryptographic verification"); continue;  }
                     }
@@ -477,24 +490,25 @@ pub async fn consensus_engine(
             // branch one - receiving a vote
             Some(request) = vote_receiver.recv() => {
                 match request {
-                    ActorRequest::PeerVote { vote_type, pubkey, signed_msg, counters } => {
+                    ActorRequest::PeerVote { vote_type, pubkey, signed_msg, counters, unsigned_msg: _ } => {
                         // 1) prepare the stage code
                         let stage_code = if &vote_type[..] == b"PREPARE" { b"PREP" }
                         else if &vote_type[..] == b"COMMIT" { b"COMT" } else { return return_err("invalid vote type") };
 
                         // vote key size: 32 (pubkey) + 4 (stage code) + 4 (round)
                         let mut vote_key: [u8; 40] = [0u8; 40];
+                        let mut key_cursor: &mut [u8] = &mut vote_key[..];
 
-                        (&mut vote_key[..]).write_all(pubkey.as_ref())?;
-                        (&mut vote_key[..]).write_all(stage_code.as_ref())?;
-                        (&mut vote_key[..]).write_all(counters[0].to_le_bytes().as_ref())?;
+                        key_cursor.write_all(pubkey.as_ref())?;
+                        key_cursor.write_all(stage_code.as_ref())?;
+                        key_cursor.write_all(counters[0].to_le_bytes().as_ref())?;
 
                         // check the vote duplication guard for duplicated votes
                         if dedup_guard.contains(vote_key.as_ref()) { eprintln!("Duplication attempt detected from peer"); continue; }
 
                         // insert the duplication guard key into the map
                         // TODO - this keeps on triggering. I couldn't tell you why
-                        // dedup_guard.insert(vote_key).unwrap();
+                        dedup_guard.insert(vote_key).unwrap();
 
                         // 2) count that vote underneath its stage map
                         if stage_code == b"PREP" {
@@ -519,15 +533,16 @@ pub async fn consensus_engine(
                                 prepare_votes.get_mut(&counters[0]).unwrap().0 += 1;
 
                                 // do vote_count + 1 because we are reading a stale votecount
-                                if vote_count + 1 > quorum as u8 {
+                                if vote_count + 1 >= quorum as u8 {
+                                    // get the transaction to send the vote - safely unwrap, because is confirmed
+                                    // to be in the tx_map from the verify code
+                                    let mut tx = transaction_map.get_mut(&counters[0]).unwrap();
                                     send_vote(&mut commit_votes, counters, "COMMIT", tools,
-                                        signing_key, &mut serialization_pool, &mut sleep).await;
+                                        signing_key, &mut serialization_pool, &mut sleep, &mut tx).await;
                                     prepare_votes.get_mut(&counters[0]).unwrap().1 = true;
                                     println!("prepare quorum reached, now into commit phase");
                                 }
-                            } else { 
-                                println!("late vote received - self counter {}, given counter: {}", tools.sequence_counter, counters[0]); 
-                                continue; };
+                            } else { println!("late vote received"); continue; };
                         } else if stage_code == b"COMT" {
                             // check if this round has started/has any votes, and add it to the counter
                             if let Some((vote_count, vote_complete)) = commit_votes.get_mut(&counters[0]) {
@@ -590,7 +605,7 @@ pub async fn consensus_engine(
                             reset_timer(&mut sleep, 1500);
                         }
 
-                        if let ActorRequest::ConsensusRequest { transaction: tx } = tx_request {
+                        if let ActorRequest::ConsensusRequest { transaction: mut tx } = tx_request {
                             // given node verifying the transaction themselves, verify the *client* transaction to see if it is valid
                             match verify_transaction(&tx.client_key, &tx.unsigned_msg, &tx.signed_msg).await {
                                 Ok(()) => {
@@ -611,12 +626,13 @@ pub async fn consensus_engine(
                                     // else, get the counters from the transaction
                                     let counters: [u32; 2] = [tools.sequence_counter, tools.view_number];
 
+                                    // send the vote before storing the transaction in the map
+                                    send_vote(&mut prepare_votes, counters, "PREPARE", tools,
+                                        signing_key, &mut serialization_pool, &mut sleep, &mut tx).await;
+
                                     // store the transaction in the map, and send prepare votes
                                     let Ok(_) = transaction_map.insert(seq_counter, tx)
                                         else { eprintln!("Could not insert transaction"); return Ok(()) };
-
-                                    send_vote(&mut prepare_votes, counters, "PREPARE", tools,
-                                        signing_key, &mut serialization_pool, &mut sleep).await;
                                 },
                                 Err(_) => { eprintln!("Transaction verification failed"); } // then skip to waiting for a quorum
                             }

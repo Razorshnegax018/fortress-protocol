@@ -1,5 +1,11 @@
 ### Journey documentation
 
+- Dec 23rd
+  - Did some consensus correctness updates: 
+    - Pubkeys from peer votes and local to the reader task aren't guaranteed to be the same. So a node can have their actual pubkey with the local tcp connection but then send completely different pubkeys to duplicate votes. In the reader task, the vote pubkey is now overwritten with the local one
+    - We also don't verify the key and value actually matches the unsigned msg. so we do that during connection.
+    - Created a full vote struct with a tx digest, stage, and sequence/view numbers to sign instead of just signing vote stage
+
 - Dec 22nd
   - There were actually 2 bugs afoot - 1st was that I was reading a dry vote count (since I extracted the vote count variable so that I wouldn't need a reference, it was reading the pre-increment vote count) and 2nd was the aformentoned 'stale sequence number' count (transactions coming in during consensus get incorrect sequence numbers)
   - What to do next: implement a proper watermarking and checkpoint system. establish checkpoint size L = whatever, and window size K = 2L. Start low watermark h at 0 and high watermark H at K. Don't check for strict equality on sequence counters, check for between watermarks h <= seq_counter <= H. Upon each checkpoint reached, send a CHECKPOINT message with signed consensus state to update watermarks (h += L, H += L)  

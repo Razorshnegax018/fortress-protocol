@@ -11,6 +11,7 @@ use tokio_util::{codec::{Framed, LengthDelimitedCodec}};
 use crate::{infra_main::{ActorRequest, ConsensusTools}, infra_peer::ConnectionPacket};
 
 use heapless::index_set::FnvIndexSet;
+use sha2::{Digest, Sha256};
 
 thread_local! {
     /// thread local global static to check if the leader has responded or not
@@ -76,6 +77,7 @@ where Writer: AsyncWriteExt + Unpin {
 }
 
 use tokio::sync::mpsc::error::TryRecvError;
+use crate::infra_main::{Transaction, Vote};
 
 fn build_vote_key(vote_type: &[u8], pubkey: &[u8], counters: [u32; 2]) -> io::Result<[u8; 40]> {
     let stage_code = if vote_type == b"PREPARE" { b"PREP" }
@@ -104,7 +106,7 @@ pub async fn wait_for_quorum(
 
     while let Some(value) = vote_receiver.recv().await {
         match value {
-            ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters: _ } => {
+            ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters: _, unsigned_msg: _ } => {
 
                 // first check if the vote is for the right stage
                 if vote_type == Bytes::from_static(stage)  {
@@ -131,7 +133,7 @@ pub async fn wait_for_quorum(
 pub async fn peer_wait_for_quorum(
     vote_receiver: &mut mpsc::Receiver<ActorRequest>, sequence_counters: (u32, u32),
     quorum_counter: &mut u32, faulty: u32, stage: &'static [u8], tools: &mut ConsensusTools,
-    signing_key: &SigningKey, self_id: u8) {
+    signing_key: &SigningKey, self_id: u8, transaction: &mut Transaction) {
 
     let mut serialization_pool = BytesMut::with_capacity(512);
 
@@ -150,7 +152,7 @@ pub async fn peer_wait_for_quorum(
         tokio::select! {
             Some(value) = vote_receiver.recv() => {
                 match value {
-                    ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters } => {
+                    ActorRequest::PeerVote { vote_type, signed_msg: _, pubkey, counters, unsigned_msg: _ } => {
 
                         // first check if the vote is for the right stage, or if it's a view change
                         if Bytes::from_static(stage) == vote_type {
@@ -186,11 +188,27 @@ pub async fn peer_wait_for_quorum(
 
                 counters[0] = tools.view_number; counters[0] = tools.sequence_counter;
 
-                // craft and serialize the view change vote
+                // create the digest by concatenating the key and value
+                let tx_feed = [&transaction.key[..], &transaction.value[..]][..].concat();
+                let tx_digest: [u8; 32] = Sha256::digest(tx_feed).into();
+
+                // build and sign the vote
+                let vote = Vote {
+                    sequence_counter: transaction.seq_counter,
+                    view_number: transaction.view_number,
+                    stage: "VIEW-CHANGE".as_bytes(),
+                    digest: tx_digest
+                };
+
+                let vote_bytes = serialize_into(&mut serialization_pool, &vote);
+                let signed_vote = signing_key.sign(vote_bytes.as_ref()).to_bytes();
+
                 let view_change_vote = ActorRequest::PeerVote {
-                    vote_type: Bytes::from_static(b"VIEW-CHANGE"),
-                    signed_msg: Bytes::copy_from_slice(&signing_key.sign(b"VIEW-CHANGE").to_bytes()),
-                    pubkey: signing_key.verifying_key().to_bytes(), counters
+                    vote_type: Bytes::from_static("VIEW-CHANGE".as_bytes()),
+                    pubkey: signing_key.verifying_key().to_bytes(),
+                    signed_msg: Bytes::copy_from_slice(&signed_vote),
+                    unsigned_msg: Bytes::copy_from_slice(&vote_bytes),
+                    counters: [transaction.seq_counter, transaction.view_number]
                 };
 
                 let vote_bytes = serialize_into(&mut serialization_pool, &view_change_vote).freeze();
@@ -217,7 +235,7 @@ pub async fn peer_wait_for_quorum(
 
                     while let Some(value) = vote_receiver.recv().await {
                         match value {
-                            ActorRequest::PeerVote { ref vote_type, signed_msg: _, pubkey, counters: _ } => {
+                            ActorRequest::PeerVote { ref vote_type, signed_msg: _, pubkey, counters: _, unsigned_msg: _ } => {
 
                                 // first check if the vote is for the right stage
                                 if *vote_type == Bytes::from_static(b"VIEW-CHANGE")  {
@@ -331,7 +349,8 @@ pub async fn send_vote(
     tools: &mut ConsensusTools,
     signing_key: &mut SigningKey,
     serialization_pool: &mut BytesMut,
-    sleep: &mut Pin<&mut Sleep>) {
+    sleep: &mut Pin<&mut Sleep>,
+    transaction: &mut Transaction) {
     // add self to counter
     if let Some((vote_count, _)) = counter_map.get_mut(&counters[0]) {
         *vote_count += 1
@@ -339,7 +358,7 @@ pub async fn send_vote(
     else { println!("Could not insert vote"); return }; }
 
     // once the transaction has been verified craft the given stage vote
-    let vote_payload = create_vote(stage, &signing_key, serialization_pool, counters);
+    let vote_payload = create_vote(stage, &signing_key, serialization_pool, transaction);
 
     reset_timer(sleep, 1500);
 
@@ -361,13 +380,33 @@ pub async fn send_with_timeout(
     }
 }
 
-pub fn create_vote(vote_type: &'static str, signing_key: &SigningKey, serialization_pool: &mut BytesMut, counters: [u32; 2]) -> Bytes {
-    let signed_prepare_vote = signing_key.sign(vote_type.as_bytes()).to_bytes();
+pub fn create_vote(
+    vote_type: &'static str,
+    signing_key: &SigningKey,
+    serialization_pool: &mut BytesMut,
+    transaction: &mut Transaction) -> Bytes {
 
-    let prepare_vote = ActorRequest::PeerVote { 
-        vote_type: Bytes::from_static(vote_type.as_bytes()), 
-        signed_msg: Bytes::copy_from_slice(&signed_prepare_vote),
-        pubkey: signing_key.verifying_key().to_bytes(), counters
+    // create the digest by concatenating the key and value
+    let tx_feed = [&transaction.key[..], &transaction.value[..]][..].concat();
+    let tx_digest: [u8; 32] = Sha256::digest(tx_feed).into();
+
+    // build and sign the vote
+    let vote = Vote {
+        sequence_counter: transaction.seq_counter,
+        view_number: transaction.view_number,
+        stage: vote_type.as_bytes(),
+        digest: tx_digest
+    };
+
+    let vote_bytes = serialize_into(serialization_pool, &vote);
+    let signed_vote = signing_key.sign(vote_bytes.as_ref()).to_bytes();
+
+    let prepare_vote = ActorRequest::PeerVote {
+        pubkey: signing_key.verifying_key().to_bytes(),
+        vote_type: Bytes::from_static(vote_type.as_bytes()),
+        signed_msg: Bytes::copy_from_slice(&signed_vote),
+        unsigned_msg: Bytes::copy_from_slice(&vote_bytes),
+        counters: [transaction.seq_counter, transaction.view_number]
     };
 
     return serialize_into(serialization_pool, &prepare_vote).freeze().clone();

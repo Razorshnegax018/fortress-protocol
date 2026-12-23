@@ -177,7 +177,7 @@ pub async fn start_bootnode() {
 							bincode::serialize_into((&mut payload).writer(), &RefuseConnection { msg: b"Validators Full" }).unwrap();
 							
 							// send it to connected peer and continue on with loop
-							socket_framed.send(payload.split_off(payload.len()).freeze()).await?; continue;
+							socket_framed.send(payload.split().freeze()).await?; continue;
 						}
 
 						// For now, just send the ID as an u8 first without standardizing it.

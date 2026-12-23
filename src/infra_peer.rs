@@ -287,6 +287,10 @@ async fn start_server(
                         let unsigned_msg = slice_out(&mut client_tx);
                         let signed_msg = slice_out(&mut client_tx);
 
+                        // to actually authenticate the state transition is the correct, verify the unsigned message
+                        if unsigned_msg == Bytes::from([&key[..], &value[..]].concat()) {}
+                        else { println!("unsigned msg value mismatch detected"); continue; }
+
                         // we store the sequence counter as '0' here because reading it on this thread can trigger
                         // a race condition, where the sequence counter can get read right before it gets edited in consensus
 
@@ -394,24 +398,24 @@ pub async fn peer_consensus_engine(
             // branch one - receiving a vote
             Some(request) = vote_receiver.recv() => {
                 match request {
-                    ActorRequest::PeerVote { vote_type, pubkey, signed_msg, counters } => {
+                    ActorRequest::PeerVote { vote_type, pubkey, signed_msg, counters, unsigned_msg: _ } => {
                         // 1) prepare the stage code
                         let stage_code = if &vote_type[..] == b"PREPARE" { b"PREP" }
                         else if &vote_type[..] == b"COMMIT" { b"COMT" } else { return return_err("invalid vote type") };
 
                         // vote key size: 32 (pubkey) + 4 (stage code) + 4 (round)
                         let mut vote_key: [u8; 40] = [0u8; 40];
+                        let mut key_cursor: &mut [u8] = &mut vote_key[..];
 
-                        (&mut vote_key[..]).write_all(pubkey.as_ref())?;
-                        (&mut vote_key[..]).write_all(stage_code.as_ref())?;
-                        (&mut vote_key[..]).write_all(counters[0].to_le_bytes().as_ref())?;
+                        key_cursor.write_all(pubkey.as_ref())?;
+                        key_cursor.write_all(stage_code.as_ref())?;
+                        key_cursor.write_all(counters[0].to_le_bytes().as_ref())?;
 
                         // check the vote duplication guard for duplicated votes
                         if dedup_guard.contains(vote_key.as_ref()) { eprintln!("Duplication attempt detected from peer"); continue; }
 
                         // insert the duplication guard key into the map
-                        // TODO - this keeps on triggering. I couldn't tell you why
-                        // dedup_guard.insert(vote_key).unwrap();
+                        dedup_guard.insert(vote_key).unwrap();
 
                         // 2) count that vote underneath it's stage map
                         if stage_code == b"PREP" {
@@ -431,16 +435,17 @@ pub async fn peer_consensus_engine(
                             if vote_complete == false {
                                 // remember - (vote_count, vote_complete) - so .0 is vote count. increment count
                                 prepare_votes.get_mut(&counters[0]).unwrap().0 += 1;
-                                println!("counted prepare vote, now at {}", prepare_votes.get_mut(&counters[0]).unwrap().0);
 
-                                if vote_count + 1 > quorum as u8 {
-                                    println!("vote count passed quorum of {quorum}");
+                                if vote_count + 1 >= quorum as u8 {
+                                    // get the transaction to send the vote - safely unwrap, because is confirmed
+                                    // to be in the tx_map from the verify code
+                                    let mut tx = transaction_map.get_mut(&counters[0]).unwrap();
                                     send_vote(&mut commit_votes, counters, "COMMIT", tools,
-                                        signing_key, serialization_pool, &mut sleep).await;
+                                        signing_key, serialization_pool, &mut sleep, &mut tx).await;
                                     prepare_votes.get_mut(&counters[0]).unwrap().1 = true;
+                                    println!("prepare quorum reached, now into commit phase");
                                 }
-                            } else { println!("late vote received - self counter {}, given counter: {}", tools.sequence_counter, counters[0]); 
-                            continue; };
+                            } else { println!("late vote received"); continue; };
                         } else if stage_code == b"COMT" {
                             // check if this round has started/has any votes, and add it to the counter
                             if let Some((vote_count, _)) = commit_votes.get_mut(&counters[0]) {
@@ -472,7 +477,7 @@ pub async fn peer_consensus_engine(
             // 2nd branch: receive transaction requests
             Some(request) = tx_receiver.recv() => {
                 match request {
-                    ActorRequest::ConsensusRequest { transaction: tx } => {
+                    ActorRequest::ConsensusRequest { transaction: mut tx } => {
                         // given node verifying the transaction themselves, verify the *client* transaction to see if it is valid
                         match verify_transaction(&tx.client_key, &tx.unsigned_msg, &tx.signed_msg).await {
                             Ok(()) => {
@@ -489,10 +494,8 @@ pub async fn peer_consensus_engine(
 
                                 // TODO - the actual issue is that peers aren't supposed to have their own sequence numbers at all, only the leader stamps
                                 //  transactions with seq numbers, peers just check if the number is within a specific watermark range
-                                if (tools.view_number != tx.view_number) {
-                                    eprintln!("sequence counter or view number discrepancy");
-
-                                    println!("self seq counter: {}, given seq counter: {}", tools.sequence_counter, tx.seq_counter);
+                                if tools.view_number != tx.view_number {
+                                    eprintln!("or view number discrepancy");
 
                                     continue;
                                 }
@@ -500,12 +503,13 @@ pub async fn peer_consensus_engine(
                                 // else, get the counters from the transaction
                                 let counters: [u32; 2] = [tools.sequence_counter, tools.view_number];
 
+                                // send vote before storing transaction
+                                send_vote(&mut prepare_votes, counters, "PREPARE", tools,
+                                    signing_key, serialization_pool, &mut sleep, &mut tx).await;
+
                                 // store the transaction in the map, and send prepare votes
                                 let Ok(_) = transaction_map.insert(tx.seq_counter, tx)
                                     else { eprintln!("Could not insert transaction"); return Ok(()) };
-
-                                send_vote(&mut prepare_votes, counters, "PREPARE", tools,
-                                    signing_key, serialization_pool, &mut sleep).await;
 
                                 println!("prepare vote sent");
                             },
@@ -513,7 +517,7 @@ pub async fn peer_consensus_engine(
                         }
                     },
 
-                   ActorRequest::PeerConsensusRequest { mut transaction } => {
+                   ActorRequest::PeerConsensusRequest { transaction } => {
                         // first, place the correct view number and sequence counter at the thread boundary
                         let mut new_tx = transaction;
                         new_tx.view_number = tools.view_number;
